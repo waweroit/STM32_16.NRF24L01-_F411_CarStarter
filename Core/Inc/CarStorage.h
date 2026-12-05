@@ -14,4 +14,6 @@ bool CarStorage_Init(W25Q_HandleTypeDef *flash);
 const CarStoredData *CarStorage_Get(void);
 bool CarStorage_Save(const CarStoredData *data);
 bool CarStorage_Ready(void);
+bool CarStorage_IsPersistent(void);
+void CarStorage_UseRam(void);
 #endif

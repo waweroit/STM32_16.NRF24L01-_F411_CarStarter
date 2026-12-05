@@ -39,24 +39,28 @@ static bool Empty(const Record *r)
     return true;
 }
 /** Sprawdza nagłówek, znacznik zakończenia zapisu, CRC i zakresy pól rekordu r. */
+static bool ValidData(const CarStoredData *data)
+{
+    return data->stopSeconds >= CAR_MIN_STOP_SECONDS && data->stopSeconds <= CAR_MAX_STOP_SECONDS &&
+           data->bootCounter <= 0xFFFFFFu && data->rootInitialized <= 1u &&
+           ((!data->runningMv && !data->stoppedMv) ||
+            Car_ThresholdsValid(data->runningMv, data->stoppedMv));
+}
+
 static bool Valid(const Record *r)
 {
     return r->magic == MAGIC && r->version == 1u && r->commit == COMMIT &&
            r->sequence != 0u && r->crc == Crc((const uint8_t *)r, sizeof(*r)-8u) &&
-           r->data.stopSeconds >= CAR_MIN_STOP_SECONDS && r->data.stopSeconds <= CAR_MAX_STOP_SECONDS &&
-           r->data.bootCounter <= 0xFFFFFFu && r->data.rootInitialized <= 1u &&
-           ((!r->data.runningMv && !r->data.stoppedMv) ||
-            Car_ThresholdsValid(r->data.runningMv, r->data.stoppedMv));
+           ValidData(&r->data);
 }
-/** Przeszukuje dwa sektory pamięci flash i odtwarza dane z najnowszego poprawnego rekordu.
- * Zwraca false przy błędzie odczytu lub gdy zajęta pamięć nie zawiera poprawnego rekordu. */
+/** Odtwarza najnowszy poprawny rekord. NULL wybiera ustawienia domyślne w RAM. */
 bool CarStorage_Init(W25Q_HandleTypeDef *flash)
 {
-    device = flash; ready = false; haveRecord = false; sequence = 0u;
+    device = NULL; ready = false; haveRecord = false; sequence = 0u;
     bool allEmpty = true;
-    for (uint32_t addr = 0; addr < 2u*W25Q64_SECTOR_SIZE; addr += RECORD_SIZE) {
+    for (uint32_t addr = 0; flash && addr < 2u*W25Q64_SECTOR_SIZE; addr += RECORD_SIZE) {
         Record r;
-        if (!W25Q_Read(device, addr, (uint8_t *)&r, sizeof(r))) return false;
+        if (!W25Q_Read(flash, addr, (uint8_t *)&r, sizeof(r))) return false;
         if (!Empty(&r)) allEmpty = false;
         if (Valid(&r) && (!haveRecord || r.sequence > sequence)) {
             sequence = r.sequence; current = r.data; latestAddress = addr; haveRecord = true;
@@ -72,44 +76,54 @@ bool CarStorage_Init(W25Q_HandleTypeDef *flash)
         current.runningMv = CAR_DEFAULT_RUNNING_MV;
         current.stoppedMv = CAR_DEFAULT_STOPPED_MV;
     }
+    device = flash;
     ready = true;
     return true;
 }
 /** Udostępnia do odczytu bieżącą kopię danych w RAM, przygotowaną przez CarStorage_Init(). */
 const CarStoredData *CarStorage_Get(void) { return &current; }
-/** Zwraca stan gotowości dziennika ustalony przy inicjalizacji i aktualizowany po błędach
- * zapisu. */
+/** Kopia danych pozostaje dostępna w RAM po przejściu w tryb awaryjny. */
 bool CarStorage_Ready(void) { return ready; }
-/** Dopisuje pełną kopię danych wskazanych przez data. Zwraca true po zatwierdzeniu rekordu i
- * sprawdzeniu odczytanej kopii. */
-bool CarStorage_Save(const CarStoredData *data)
+bool CarStorage_IsPersistent(void) { return device != NULL; }
+void CarStorage_UseRam(void) { device = NULL; }
+
+/** Dopisuje i weryfikuje pełny rekord w W25Q64. */
+static bool SavePersistent(const CarStoredData *data)
 {
-    if (!ready || !data || sequence == UINT32_MAX) return false;
+    if (sequence == UINT32_MAX) return false;
     uint32_t sector = haveRecord ? latestAddress & ~(W25Q64_SECTOR_SIZE-1u) : 0u;
     uint32_t addr = haveRecord ? latestAddress + RECORD_SIZE : 0u;
     Record r;
     /* Skip torn records; never program over non-erased bytes. */
     while (addr < sector + W25Q64_SECTOR_SIZE) {
-        if (!W25Q_Read(device, addr, (uint8_t *)&r, sizeof(r))) goto fail;
+        if (!W25Q_Read(device, addr, (uint8_t *)&r, sizeof(r))) return false;
         if (Empty(&r)) break;
         addr += RECORD_SIZE;
     }
     if (addr >= sector + W25Q64_SECTOR_SIZE) {
         addr = sector ^ W25Q64_SECTOR_SIZE;
-        if (!W25Q_EraseSector(device, addr)) goto fail;
+        if (!W25Q_EraseSector(device, addr)) return false;
     }
     memset(&r, 0, sizeof(r));
     r.magic = MAGIC; r.version = 1u; r.sequence = sequence + 1u; r.data = *data;
     r.crc = Crc((const uint8_t *)&r, sizeof(r)-8u); r.commit = COMMIT;
     /* Znacznik commit zapisujemy osobno na końcu. Po zaniku zasilania skanowanie
      * pomija rekord bez poprawnego znacznika. */
-    if (!Valid(&r) || !W25Q_Write(device, addr, (const uint8_t *)&r, sizeof(r)-4u) ||
-        !W25Q_Write(device, addr+sizeof(r)-4u, (const uint8_t *)&r.commit, 4u)) goto fail;
+    if (!W25Q_Write(device, addr, (const uint8_t *)&r, sizeof(r)-4u) ||
+        !W25Q_Write(device, addr+sizeof(r)-4u, (const uint8_t *)&r.commit, 4u)) return false;
     Record check;
-    if (!W25Q_Read(device, addr, (uint8_t *)&check, sizeof(check)) || memcmp(&check, &r, sizeof(r))) goto fail;
-    current = *data; sequence = r.sequence; latestAddress = addr; haveRecord = true;
+    if (!W25Q_Read(device, addr, (uint8_t *)&check, sizeof(check)) || memcmp(&check, &r, sizeof(r))) return false;
+    sequence = r.sequence; latestAddress = addr; haveRecord = true;
     return true;
-fail:
-    ready = false;
-    return false;
+}
+
+/** Ponawia nieudany zapis i po drugim błędzie zachowuje dane wyłącznie w RAM. */
+bool CarStorage_Save(const CarStoredData *data)
+{
+    if (!ready || !data || !ValidData(data)) return false;
+    if (CarStorage_IsPersistent() && !SavePersistent(data) && !SavePersistent(data)) {
+        CarStorage_UseRam();
+    }
+    current = *data;
+    return true;
 }

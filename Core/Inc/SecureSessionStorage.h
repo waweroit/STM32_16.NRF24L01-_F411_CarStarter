@@ -9,8 +9,7 @@ extern "C" {
 #endif
 
 /**
- * Returns a new monotonically increasing 24-bit boot counter.
- * The counter is persisted in the external W25Q64 journal.
+ * Returns the next 24-bit boot counter. A RAM-only cold start returns 1.
  */
 bool SecureSessionStorage_NextBootCounter(uint32_t *bootCounter);
 

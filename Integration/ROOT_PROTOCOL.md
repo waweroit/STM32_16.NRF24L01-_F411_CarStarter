@@ -70,14 +70,21 @@ z oczekiwaną wartością. Flaga steruje szczegółowymi logami USB CarStartera,
 jest zachowywana podczas STOP i wraca do OFF po resecie MCU.
 
 SET_THRESHOLDS wymaga aktualnego tokena i wartości `0 < stoppedMv < runningMv
-<= 16000`. CarStarter zwraca THRESHOLDS po zatwierdzeniu zapisu w W25Q64,
-a przy odrzuceniu zwraca RESULT. Podczas sekwencji silnika lub odliczania
+<= 16000`. CarStarter zwraca THRESHOLDS po przyjęciu progów. Przy aktywnej W25Q64
+zapisuje je trwale, a przy błędzie pamięci stosuje je w RAM. Przy odrzuceniu
+zwraca RESULT. Podczas sekwencji silnika lub odliczania
 urządzenie zwraca BUSY. GET_THRESHOLDS zwraca bieżące progi.
 Po TELEMETRY ROOT wstrzymuje polecenia progów do odebrania kolejnego READY.
 Od READY odczekuje 50 ms na przełączenie radia CarStartera do nasłuchu.
 ROOT może ponowić odczyt GET_THRESHOLDS maksymalnie dwa razy w ciągu 5 s,
 z zachowaniem tej samej reguły. Odpowiedź na GET lub udany SET ma typ
-THRESHOLDS (0x2E).
+THRESHOLDS (0x2E). CarStarter daje Rootowi co najmniej 5 ms na powrót do
+nasłuchu przed zakolejkowaniem odpowiedzi. Po błędzie łącza może ponowić samą
+odpowiedź raz w tym oknie, bez ponownego stosowania ustawień.
+
+Po końcu okna CarStarter odrzuca zaległe odpowiedzi odczytów, telemetrię
+i READY. Oczekujące wyniki START/STOP z identyfikatorami zostają w kolejce.
+Po wybudzeniu CarStarter składa nowy raport.
 
 TELEMETRY:
 
@@ -85,7 +92,7 @@ TELEMETRY:
 |---|---:|---|
 | 0 | 1 | wersja 1 |
 | 1 | 1 | silnik: 0 unknown, 1 stopped, 2 running |
-| 2 | 1 | flagi: bit0 ADC valid, bit1 temperatura valid, bit2 auto-stop, bit3 stop po double click, bit4 sekwencja w toku, bit5 storage fault |
+| 2 | 1 | flagi: bit0 ADC valid, bit1 temperatura valid, bit2 auto-stop, bit3 stop po double click, bit4 sekwencja w toku, bit5 ustawienia w RAM bez W25Q64 |
 | 3 | 2 | napięcie akumulatora u16, mV; używać tylko przy bit0=1 |
 | 5 | 2 | temperatura i16, 0,01 °C; 0x8000 invalid |
 | 7 | 2 | pozostały czas gaszenia w sekundach; 0 bez odliczania lub po upływie |
@@ -111,8 +118,9 @@ RESULT:
 | 13 | TIMER_CANCELLED — pojedynczy klik |
 
 START zwraca najpierw ACCEPTED i później wynik końcowy z tym samym request ID.
-Gdy wiadomość zawiera `minutes`, CarStarter zapisuje limit pracy wraz z ID w jednym rekordzie
-W25Q64. Wersja 10 B korzysta z zapisanego limitu. Po zapisie CarStarter ponownie sprawdza
+Gdy wiadomość zawiera `minutes`, CarStarter aktualizuje limit pracy razem z ID
+w dzienniku W25Q64 albo w RAM w trybie awaryjnym. Wersja 10 B korzysta z bieżącego limitu.
+Po aktualizacji CarStarter ponownie sprawdza
 okno przed rozpoczęciem START. Po zakończeniu sekwencji nadaje wynik i nową telemetrię.
 STOP zwraca ACCEPTED po rozpoczęciu impulsu i końcowy wynik z tym samym ID
 oraz sesją Secure nadawcy polecenia. Przy wcześniej rozpoznanym zatrzymaniu

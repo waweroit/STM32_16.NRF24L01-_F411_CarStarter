@@ -13,15 +13,21 @@ bool CarPower_UsbActive(void)
 {
     return hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED;
 }
-/** Usypia pozostałe peryferia po zamknięciu okna radiowego. */
+/** Wybudza dostępną pamięć. Przy ponowieniu sprawdza również identyfikator JEDEC. */
+static bool WakeFlash(W25Q_HandleTypeDef *flash)
+{
+    return !flash || W25Q_Wake(flash) || W25Q_Init(flash, flash->hspi, flash->cs_port, flash->cs_pin);
+}
+
+/** Usypia pozostałe peryferia po zamknięciu okna radiowego. W trybie RAM flash jest NULL. */
 CarSleepResult CarPower_Sleep(W25Q_HandleTypeDef *flash)
 {
     if (CarButton_Busy() || CarButton_WakePending()) return CAR_SLEEP_CANCELLED;
-    if (!W25Q_PowerDown(flash)) return CAR_SLEEP_CANCELLED;
+    if (flash && !W25Q_PowerDown(flash) && !W25Q_PowerDown(flash)) return CAR_FLASH_POWER_ERROR;
     CarSensors_Suspend();
     if (USBD_DeInit(&hUsbDeviceFS) != USBD_OK) {
         MX_USB_DEVICE_Init();
-        return W25Q_Wake(flash) ? CAR_SLEEP_CANCELLED : CAR_FLASH_WAKE_ERROR;
+        return WakeFlash(flash) ? CAR_SLEEP_CANCELLED : CAR_FLASH_POWER_ERROR;
     }
     HAL_RTCEx_DeactivateWakeUpTimer(&hrtc);
     __HAL_RTC_WAKEUPTIMER_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
@@ -57,6 +63,6 @@ CarSleepResult CarPower_Sleep(W25Q_HandleTypeDef *flash)
     HAL_NVIC_ClearPendingIRQ(RTC_WKUP_IRQn);
     HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
     MX_USB_DEVICE_Init();
-    if (!W25Q_Wake(flash)) return CAR_FLASH_WAKE_ERROR;
+    if (!WakeFlash(flash)) return CAR_FLASH_POWER_ERROR;
     return slept ? CAR_SLEEP_COMPLETED : CAR_SLEEP_CANCELLED;
 }

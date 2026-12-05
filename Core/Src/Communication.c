@@ -89,6 +89,25 @@ bool Communication_Send(Communication_t *context,
                         const void *payload,
                         uint16_t payloadLength)
 {
+    return Communication_SendWithPolicy(context, destinationId, messageType, payload,
+                                        payloadLength, COMMUNICATION_TX_THIS_WINDOW);
+}
+
+static bool QueueTx(Communication_t *context, const CommunicationMessage_t *message)
+{
+    if (context->txCount == COMMUNICATION_TX_QUEUE_DEPTH) return false;
+    context->txQueue[(context->txHead + context->txCount) % COMMUNICATION_TX_QUEUE_DEPTH] = *message;
+    ++context->txCount;
+    return true;
+}
+
+bool Communication_SendWithPolicy(Communication_t *context,
+                                  uint8_t destinationId,
+                                  SecureMessageType_t messageType,
+                                  const void *payload,
+                                  uint16_t payloadLength,
+                                  CommunicationTxPolicy policy)
+{
     CommunicationMessage_t message;
 
     if (context == NULL || !context->initialized ||
@@ -105,16 +124,14 @@ bool Communication_Send(Communication_t *context,
     message.destinationId = destinationId;
     message.messageType = messageType;
     message.payloadLength = payloadLength;
+    message.txPolicy = policy;
 
     if (payloadLength > 0u)
     {
         memcpy(message.payload, payload, payloadLength);
     }
 
-    if (context->txCount == COMMUNICATION_TX_QUEUE_DEPTH) return false;
-    context->txQueue[(context->txHead + context->txCount) % COMMUNICATION_TX_QUEUE_DEPTH] = message;
-    ++context->txCount;
-    return true;
+    return QueueTx(context, &message);
 }
 
 CommunicationStatus_t Communication_Process(Communication_t *context)
@@ -179,6 +196,27 @@ bool Communication_ResetTxQueue(Communication_t *context)
     if (context == NULL || !context->initialized) return false;
     context->txHead = context->txCount = 0u;
     return true;
+}
+
+bool Communication_DiscardWindowTraffic(Communication_t *context)
+{
+    if (context == NULL || !context->initialized) return false;
+
+    uint8_t originalCount = context->txCount;
+    uint8_t retainedCount = 0u;
+    for (uint8_t i = 0u; i < originalCount; ++i)
+    {
+        const CommunicationMessage_t *message =
+            &context->txQueue[(context->txHead + i) % COMMUNICATION_TX_QUEUE_DEPTH];
+        if (message->txPolicy == COMMUNICATION_TX_KEEP_RESULT)
+        {
+            context->txQueue[(context->txHead + retainedCount) % COMMUNICATION_TX_QUEUE_DEPTH] = *message;
+            ++retainedCount;
+        }
+    }
+    context->txCount = retainedCount;
+    context->rxHead = context->rxCount = 0u;
+    return retainedCount != originalCount;
 }
 
 CommunicationLinkStatus_t Communication_GetLastLinkStatus(const Communication_t *context)
@@ -328,6 +366,14 @@ static CommunicationStatus_t ProcessTx(Communication_t *context)
     DebugMessage(status == COMMUNICATION_OK ? "TX" : "TX FAIL",
                  message.sourceId, message.destinationId, message.messageType,
                  message.payload, message.payloadLength);
+    if (status == COMMUNICATION_PROCESS_LINK_ERROR &&
+        message.txPolicy == COMMUNICATION_TX_RETRY_ONCE)
+    {
+        /* The single-threaded sender has already freed one TX slot. */
+        message.txPolicy = COMMUNICATION_TX_THIS_WINDOW;
+        (void)QueueTx(context, &message);
+        if (UsbDebug_IsVerbose()) DebugPrintf("CAR threshold reply retry queued\r\n");
+    }
     return status;
 }
 

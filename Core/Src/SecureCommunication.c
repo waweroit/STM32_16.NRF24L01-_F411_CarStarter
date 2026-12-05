@@ -160,7 +160,7 @@ SecureTransportStatus_t SecureCommunication_ProcessFrame(
             data.rootInitialized = 1u;
             data.rootSession = peer->acceptedRxSessionId;
             data.rootCounter = peer->lastAcceptedRxCounter;
-            /* Persist authenticated receive state BEFORE delivering any command. */
+            /* Record authenticated receive state before delivering any command. */
             if (!CarStorage_Save(&data)) {
                 context->transport.lastProtocolStatus = SECURE_PROTOCOL_STORAGE_ERROR;
                 return SECURE_TRANSPORT_PROTOCOL_ERROR;
