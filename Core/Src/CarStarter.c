@@ -22,9 +22,10 @@ static CarEngine engine;
 static NrfLink_t radio;
 static SecureCommunication_t secure;
 static Communication_t communication;
-static bool storageOk, secureOk, radioOk, reporting, tempRequested;
-static bool radioPowered, radioWindowStarted;
+static bool secureOk, radioOk, reporting, tempRequested;
+static bool radioPowered, radioWindowStarted, radioWindowExhausted, radioWindowExpired;
 static bool debugReplyPending, thresholdReplyPending;
+static uint32_t thresholdReplyAt, startVoltageLogAt;
 static const char *storageError = "storage state";
 static uint32_t storageLogAt;
 static uint32_t cycleAt, radioPowerAt, reportAt, radioAttemptAt, readyAt, errorAt;
@@ -45,9 +46,28 @@ static const CommunicationDevice_t *Root(void) { return &communicationDevices[CA
 /** Zwraca lokalną konfigurację CarStarter używaną do inicjalizacji sesji i radia. */
 static const CommunicationDevice_t *Self(void) { return &communicationDevices[CAR_DEVICE_INDEX]; }
 /** Ustawia zasilanie kluczyka. Wartość true argumentu on włącza wyjście. */
-static void Key(bool on) { HAL_GPIO_WritePin(CarKeyPower_GPIO_Port, CarKeyPower_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET); }
+static void Key(bool on)
+{
+    HAL_GPIO_WritePin(CarKeyPower_GPIO_Port, CarKeyPower_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if ((engine.phase == CAR_KEY_WAIT || engine.phase == CAR_START_OBSERVE) && UsbDebug_IsVerbose())
+        DebugPrintf("CAR START t=%lums id=%lu PB9=%u\r\n",
+            (unsigned long)HAL_GetTick(), (unsigned long)engine.request, (unsigned)on);
+}
 /** Steruje wyjściem przycisku Start/Stop. Wartość true argumentu on odpowiada wciśnięciu. */
-static void Button(bool on) { HAL_GPIO_WritePin(StartEngineStopCarButton_GPIO_Port, StartEngineStopCarButton_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET); }
+static void Button(bool on)
+{
+    HAL_GPIO_WritePin(StartEngineStopCarButton_GPIO_Port, StartEngineStopCarButton_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if ((engine.phase == CAR_KEY_WAIT || engine.phase == CAR_START_PULSE) && UsbDebug_IsVerbose())
+        DebugPrintf("CAR START t=%lums id=%lu PA15=%u\r\n",
+            (unsigned long)HAL_GetTick(), (unsigned long)engine.request, (unsigned)on);
+}
+
+static void LogStartVoltage(uint32_t now, uint16_t mv, bool valid)
+{
+    DebugPrintf("CAR START t=%lums id=%lu voltage=%umV adc=%s running_at=%umV\r\n",
+        (unsigned long)now, (unsigned long)engine.request, (unsigned)mv,
+        valid ? "valid" : "invalid", (unsigned)engine.runningMv);
+}
 /** Loguje wynik code polecenia command powiązany z identyfikatorem request i odkłada go do
  * wysłania, jeśli w kolejce jest miejsce. */
 static void QueueResult(uint8_t command, CarResult code, uint32_t request, uint32_t rootSession)
@@ -63,6 +83,10 @@ static void EngineResult(CarResult code, uint32_t request)
     uint32_t rootSession=0u;
     if (code==CAR_RESULT_STARTED || code==CAR_RESULT_START_FAILED) {
         command=CAR_MSG_START;
+        if (UsbDebug_IsVerbose()) {
+            uint32_t now=HAL_GetTick();
+            LogStartVoltage(now, CarSensors_Millivolts(), CarSensors_VoltageValid(now));
+        }
         reporting=true; reportStep=REPORT_TELEMETRY;
     } else if (code==CAR_RESULT_STOPPED || code==CAR_RESULT_STOP_FAILED) {
         command=remoteStopRequest ? CAR_MSG_STOP : 0u;
@@ -129,7 +153,7 @@ static bool Telemetry(uint32_t now)
     data[2] = (CarSensors_VoltageValid(now) ? 1u:0u) |
               (CarSensors_Temperature()!=INT16_MIN ? 2u:0u) |
               (engine.autoStop ? 4u:0u) | (engine.buttonStop ? 8u:0u) |
-              (engine.phase!=CAR_IDLE ? 16u:0u) | (storageOk ? 0u:32u);
+               (engine.phase!=CAR_IDLE ? 16u:0u) | (CarStorage_IsPersistent() ? 0u:32u);
     Car_Put16(data+3, CarSensors_Millivolts());
     Car_Put16(data+5, (uint16_t)CarSensors_Temperature());
     Car_Put16(data+7, CarEngine_Remaining(&engine, now));
@@ -143,11 +167,42 @@ static bool TimeoutMessage(void)
     uint8_t data[2]; Car_Put16(data, (uint16_t)engine.timeoutSeconds);
     return Send(MESSAGE_TYPE_CAR_TIMEOUT, data, sizeof(data));
 }
-static bool SendThresholds(void)
+static void ScheduleThresholdReply(uint32_t now)
 {
+    thresholdReplyAt=now;
+    thresholdReplyPending=true;
+}
+
+static void ProcessThresholdReply(uint32_t now)
+{
+    if (!thresholdReplyPending || now-thresholdReplyAt<CAR_THRESHOLD_REPLY_DELAY_MS) return;
     uint8_t data[4];
     Car_Put16(data,engine.runningMv); Car_Put16(data+2,engine.stoppedMv);
-    return Send(MESSAGE_TYPE_CAR_THRESHOLDS,data,sizeof(data));
+    if (Communication_SendWithPolicy(&communication,Root()->deviceId,
+            MESSAGE_TYPE_CAR_THRESHOLDS,data,sizeof(data),COMMUNICATION_TX_RETRY_ONCE)) {
+        thresholdReplyPending=false;
+    }
+}
+
+static bool KeepResultAcrossWindows(uint8_t command)
+{
+    /* command=0 is a local engine or timer result. */
+    return command==CAR_MSG_START || command==CAR_MSG_STOP || command==0u;
+}
+
+static bool ExpireWindowTraffic(void)
+{
+    bool droppedOutgoing=Communication_DiscardWindowTraffic(&communication);
+    uint8_t retained=0u;
+    for (uint8_t i=0u; i<resultCount; ++i) {
+        PendingResult result=results[(resultHead+i)%8u];
+        if (KeepResultAcrossWindows(result.command)) results[(resultHead+retained++)%8u]=result;
+    }
+    resultCount=retained;
+    bool restartReport=reporting || droppedOutgoing;
+    reporting=false; reportStep=REPORT_TELEMETRY;
+    thresholdReplyPending=debugReplyPending=tempRequested=false;
+    return restartReport;
 }
 /** Sprawdza pola sesji i okna w pierwszych sześciu bajtach p oraz termin ważności okna
  * względem now (ms). */
@@ -158,20 +213,32 @@ static bool TokenValid(const uint8_t *p, uint32_t now)
 static bool RenewRadioWindow(uint32_t now)
 {
     if (window == UINT16_MAX) {
-        storageError = "radio window limit";
-        storageOk = false;
+        if (!radioWindowExhausted) Debug("CAR radio window limit\r\n");
+        radioWindowExhausted = true;
         return false;
     }
+    reporting=ExpireWindowTraffic();
+    radioWindowExpired=false;
     ++window;
     cycleAt = now;
     readyAt = now - 10000u;
     return true;
 }
 
+static void ServiceRadioDeadline(uint32_t now, bool engineAwake)
+{
+    if (!radioPowered || now-cycleAt<CAR_LISTEN_MS) return;
+    if (radioOk && engineAwake && !radioWindowExhausted && RenewRadioWindow(now)) return;
+    if (radioWindowExpired) return;
+    ExpireWindowTraffic();
+    radioWindowExpired=true;
+}
+
 static void OpenRadioWindow(void)
 {
     cycleAt = HAL_GetTick();
     if (!secureOk || !RenewRadioWindow(cycleAt)) return;
+    reporting=true; reportStep=REPORT_TELEMETRY;
     HAL_GPIO_WritePin(DEV_SHUTDOWN_SW_GPIO_Port, DEV_SHUTDOWN_SW_Pin, GPIO_PIN_SET);
     radioPowered = true;
     radioPowerAt = cycleAt;
@@ -217,7 +284,7 @@ static bool StartRadio(void)
                     (unsigned)rfSetup);
     }
 
-    /* Preserve queues and secure counters across STOP/radio recovery. */
+    /* Keep secure counters and retained engine results after radio initialization. */
     if (!Communication_IsInitialized(&communication)) {
         CommunicationLink_t link = NrfLink_AsCommunicationLink(&radio);
         if (!Communication_Init(&communication, &secure, &link)) return false;
@@ -239,7 +306,7 @@ static CarResult StartFromMessage(const CommunicationMessage_t *message, uint32_
     if (!TokenValid(p,now)) return CAR_RESULT_STALE_WINDOW;
     if (!*request || (message->payloadLength==11u && (!minutes || minutes>CAR_START_MAX_MINUTES)))
         return CAR_RESULT_BAD_REQUEST;
-    if (!storageOk || !CarStorage_Ready()) return CAR_RESULT_STORAGE_ERROR;
+    if (!CarStorage_Ready()) return CAR_RESULT_STORAGE_ERROR;
     CarStoredData data=*CarStorage_Get();
     if (data.lastStartRequest==*request) return CAR_RESULT_DUPLICATE;
     if (engine.phase!=CAR_IDLE || engine.autoStop || engine.buttonStop) return CAR_RESULT_BUSY;
@@ -248,7 +315,7 @@ static CarResult StartFromMessage(const CommunicationMessage_t *message, uint32_
 
     data.lastStartRequest=*request;
     if (minutes) data.stopSeconds=(uint32_t)minutes*60u;
-    if (!CarStorage_Save(&data)) { storageOk=false; return CAR_RESULT_STORAGE_ERROR; }
+    if (!CarStorage_Save(&data)) return CAR_RESULT_STORAGE_ERROR;
     CarEngine_SetTimeout(&engine,data.stopSeconds);
     now=HAL_GetTick();
     if (!TokenValid(p,now)) return CAR_RESULT_STALE_WINDOW;
@@ -282,7 +349,7 @@ static void Handle(const CommunicationMessage_t *m, uint32_t now)
         return;
     case MESSAGE_TYPE_CAR_GET_THRESHOLDS:
         if (m->payloadLength) break;
-        thresholdReplyPending=true;
+        ScheduleThresholdReply(now);
         return;
     case MESSAGE_TYPE_CAR_START:
         result=StartFromMessage(m,now,&request);
@@ -294,7 +361,7 @@ static void Handle(const CommunicationMessage_t *m, uint32_t now)
             uint16_t seconds=Car_Get16(p+6);
             if (seconds<CAR_MIN_STOP_SECONDS || seconds>CAR_MAX_STOP_SECONDS) break;
             CarStoredData data=*CarStorage_Get(); data.stopSeconds=seconds;
-            if (!storageOk || !CarStorage_Save(&data)) { storageOk=false; result=CAR_RESULT_STORAGE_ERROR; break; }
+            if (!CarStorage_Save(&data)) { result=CAR_RESULT_STORAGE_ERROR; break; }
             CarEngine_SetTimeout(&engine, seconds); result=CAR_RESULT_TIMEOUT_SAVED;
         }
         break;
@@ -308,9 +375,12 @@ static void Handle(const CommunicationMessage_t *m, uint32_t now)
                 result=CAR_RESULT_BUSY; break;
             }
             CarStoredData data=*CarStorage_Get(); data.runningMv=runningMv; data.stoppedMv=stoppedMv;
-            if (!storageOk || !CarStorage_Save(&data)) { storageOk=false; result=CAR_RESULT_STORAGE_ERROR; break; }
+            if (!CarStorage_Save(&data)) { result=CAR_RESULT_STORAGE_ERROR; break; }
             CarEngine_SetThresholds(&engine,runningMv,stoppedMv);
-            thresholdReplyPending=true;
+            now=HAL_GetTick();
+            CarEngine_Process(&engine,now,CarSensors_Millivolts(),CarSensors_VoltageValid(now));
+            ScheduleThresholdReply(now);
+            reporting=true; reportStep=REPORT_TELEMETRY;
             return;
         }
     case MESSAGE_TYPE_CAR_STOP:
@@ -333,18 +403,24 @@ static void Handle(const CommunicationMessage_t *m, uint32_t now)
  * to czas HAL w ms używany także do ponawiania READY. */
 static void ProcessOutgoing(uint32_t now)
 {
-    if (debugReplyPending) {
-        uint8_t enabled=UsbDebug_IsVerbose() ? 1u : 0u;
-        if (Send(MESSAGE_TYPE_CAR_SET_DEBUG,&enabled,sizeof(enabled))) debugReplyPending=false;
-    }
     if (resultCount) {
         PendingResult *r=&results[resultHead];
         uint8_t data[10]={r->command,(uint8_t)r->code}; Car_Put32(data+2,r->request);
         uint16_t length=6u;
         if (r->command==CAR_MSG_STOP) { Car_Put32(data+6,r->rootSession); length=10u; }
-        if (Send(MESSAGE_TYPE_CAR_RESULT,data,length)) { resultHead=(resultHead+1u)%8u; --resultCount; }
+        CommunicationTxPolicy policy=KeepResultAcrossWindows(r->command) ?
+            COMMUNICATION_TX_KEEP_RESULT : COMMUNICATION_TX_THIS_WINDOW;
+        if (Communication_SendWithPolicy(&communication,Root()->deviceId,
+                MESSAGE_TYPE_CAR_RESULT,data,length,policy)) {
+            resultHead=(resultHead+1u)%8u; --resultCount;
+        }
     }
-    if (thresholdReplyPending && SendThresholds()) thresholdReplyPending=false;
+    if (radioWindowExpired) return;
+    if (debugReplyPending) {
+        uint8_t enabled=UsbDebug_IsVerbose() ? 1u : 0u;
+        if (Send(MESSAGE_TYPE_CAR_SET_DEBUG,&enabled,sizeof(enabled))) debugReplyPending=false;
+    }
+    ProcessThresholdReply(now);
     if (reporting && CarSensors_TemperatureReady()) {
         switch (reportStep) {
         case REPORT_TELEMETRY:
@@ -380,27 +456,29 @@ void CarStarter_Init(void)
     HAL_GPIO_WritePin(BLUE_LED_GPIO_Port,BLUE_LED_Pin,GPIO_PIN_SET);
     HAL_GPIO_WritePin(GPIOA,SPI1_NRF24_CS_Pin|SPI1_EEPROM_CS_Pin,GPIO_PIN_SET);
     HAL_Delay(20u);
-    storageError = "W25Q64 init (SPI1, CS=PA4)";
-    storageOk=W25Q_Init(&flash,&hspi1,SPI1_EEPROM_CS_GPIO_Port,SPI1_EEPROM_CS_Pin);
-    if (storageOk) {
-        storageError = "journal scan (first 8 KiB)";
-        storageOk = CarStorage_Init(&flash);
+    for (unsigned attempt=0; attempt<2u; ++attempt) {
+        storageError = "W25Q64 init (SPI1, CS=PA4)";
+        if (W25Q_Init(&flash,&hspi1,SPI1_EEPROM_CS_GPIO_Port,SPI1_EEPROM_CS_Pin)) {
+            storageError = "journal scan (first 8 KiB)";
+            if (CarStorage_Init(&flash)) break;
+        }
     }
-    if (storageOk) {
+    if (CarStorage_IsPersistent()) {
         storageError = "journal update";
-        CarEngine_SetTimeout(&engine,CarStorage_Get()->stopSeconds);
-#if !CAR_USE_DEFAULT_THRESHOLDS_AT_BOOT
-        CarEngine_SetThresholds(&engine,CarStorage_Get()->runningMv,CarStorage_Get()->stoppedMv);
-#endif
-        secureOk=SecureCommunication_Init(&secure,Self()->deviceId,Self()->deviceKey) &&
-            SecureCommunication_AuthorizePeer(&secure,Root()->deviceId,Root()->deviceKey);
-        storageOk=CarStorage_Ready();
+    } else {
+        CarStorage_Init(NULL);
     }
+    secureOk=SecureCommunication_Init(&secure,Self()->deviceId,Self()->deviceKey) &&
+        SecureCommunication_AuthorizePeer(&secure,Root()->deviceId,Root()->deviceKey);
+    CarEngine_SetTimeout(&engine,CarStorage_Get()->stopSeconds);
+#if !CAR_USE_DEFAULT_THRESHOLDS_AT_BOOT
+    CarEngine_SetThresholds(&engine,CarStorage_Get()->runningMv,CarStorage_Get()->stoppedMv);
+#endif
     CarSensors_Init();
     OpenRadioWindow();
-    reportAt=cycleAt; reporting=true;
+    reportAt=cycleAt;
     DebugPrintf("CarStarter ID=%02X storage=%u secure=%u timeout=%lus running_at=%umV stopped_below=%umV\r\n",
-        Self()->deviceId,storageOk,secureOk,(unsigned long)engine.timeoutSeconds,
+        Self()->deviceId,CarStorage_IsPersistent(),secureOk,(unsigned long)engine.timeoutSeconds,
         engine.runningMv,engine.stoppedMv);
 }
 /** Wykonuje jeden przebieg pętli aplikacji. Obsługuje pomiary, przycisk, sterowanie
@@ -419,7 +497,15 @@ void CarStarter_Process(void)
     else if (click==CAR_CLICK_LONG) Debug("Button long press\r\n");
     /* A recognized cancel click takes precedence over a simultaneous expiry. */
     uint8_t previousResultCount = resultCount;
-    CarEngine_Process(&engine,now,CarSensors_Millivolts(),CarSensors_VoltageValid(now));
+    CarEnginePhase previousPhase = engine.phase;
+    uint16_t voltage = CarSensors_Millivolts();
+    bool voltageValid = CarSensors_VoltageValid(now);
+    CarEngine_Process(&engine, now, voltage, voltageValid);
+    if (engine.phase == CAR_START_OBSERVE && UsbDebug_IsVerbose() &&
+        (previousPhase != CAR_START_OBSERVE || now - startVoltageLogAt >= 1000u)) {
+        startVoltageLogAt = now;
+        LogStartVoltage(now, voltage, voltageValid);
+    }
     /* Refresh engine status first. After STOP the ADC may not be ready yet. */
     if (buttonStopPending) {
         if (engine.phase!=CAR_IDLE || now-buttonStopWaitAt>=2500u) {
@@ -444,7 +530,7 @@ void CarStarter_Process(void)
         OpenRadioWindow();
         now=HAL_GetTick();
     }
-    if (radioOk && engineAwake && now-cycleAt>=CAR_LISTEN_MS) RenewRadioWindow(now);
+    ServiceRadioDeadline(now,engineAwake);
     uint32_t radioAge = now-radioPowerAt;
     if (radioPowered && !radioOk && radioAge>=CAR_RADIO_SETTLE_MS &&
         now-cycleAt<CAR_LISTEN_MS && now-radioAttemptAt>=5000u) {
@@ -478,18 +564,17 @@ void CarStarter_Process(void)
         CommunicationMessage_t message;
         if (Communication_TryReceive(&communication,&message)) Handle(&message,HAL_GetTick());
     }
-    storageOk=storageOk && CarStorage_Ready();
     now=HAL_GetTick();
     engineAwake = CarEngine_NeedsAwake(&engine);
-    bool hold=buttonStopPending || engineAwake || CarButton_Busy() ||
+    bool hold=buttonStopPending || engineAwake || CarButton_Busy() || radioWindowExhausted ||
               (CAR_USB_KEEP_AWAKE && CarPower_UsbActive());
+    ServiceRadioDeadline(now,engineAwake);
     if (radioOk) ProcessOutgoing(now);
-    if (radioPowered && now-cycleAt>=CAR_LISTEN_MS &&
-        (!radioOk || ((!engineAwake || window==UINT16_MAX) && Communication_IsTxQueueEmpty(&communication) &&
-         !reporting && !resultCount && !tempRequested && !debugReplyPending && !thresholdReplyPending))) {
+    if (radioPowered && radioWindowExpired &&
+        (!radioOk || (Communication_IsTxQueueEmpty(&communication) && !resultCount))) {
         CloseRadioWindow();
     }
-    if (!storageOk && now-storageLogAt>=5000u && CarPower_UsbActive()) {
+    if (!CarStorage_IsPersistent() && now-storageLogAt>=5000u && CarPower_UsbActive()) {
         if (flash.initError) {
             DebugPrintf("W25Q64 PA4: %s", flash.initError);
             if (strcmp(flash.initError,"BUSY timeout")==0)
@@ -498,28 +583,22 @@ void CarStarter_Process(void)
                 DebugPrintf(" ID=%02X %02X %02X", flash.jedecId[0],flash.jedecId[1],flash.jedecId[2]);
             Debug("\r\n");
         } else {
-            DebugPrintf("CarStarter storage error: %s\r\n", storageError);
+            DebugPrintf("CarStarter W25Q64 disabled: %s\r\n", storageError);
         }
         storageLogAt=now;
     }
     UsbDebug_Process();
-    if (!hold && !radioPowered && now-cycleAt>=CAR_LISTEN_MS && !CarSensors_Busy() && storageOk) {
+    if (!hold && !radioPowered && now-cycleAt>=CAR_LISTEN_MS && !CarSensors_Busy()) {
         if (UsbDebug_IsVerbose()) Debug("STOP: 60s or user button\r\n");
-        CarSleepResult sleepResult=CarPower_Sleep(&flash);
-        if (sleepResult==CAR_FLASH_WAKE_ERROR) {
-            /* Retry wake and verify the JEDEC ID before reusing the journal. */
-            storageOk=W25Q_Init(&flash,&hspi1,SPI1_EEPROM_CS_GPIO_Port,SPI1_EEPROM_CS_Pin);
-            if (!storageOk) {
-                storageError = "W25Q64 wake";
-                secureOk=false;
-                Debug("Flash wake failed\r\n");
-            }
+        CarSleepResult sleepResult=CarPower_Sleep(CarStorage_IsPersistent() ? &flash : NULL);
+        if (sleepResult==CAR_FLASH_POWER_ERROR) {
+            storageError = "W25Q64 power down or wake";
+            CarStorage_UseRam();
         }
         OpenRadioWindow();
         reportAt=cycleAt;
-        CarSensors_RequestTemperature(); reporting=true; reportStep=REPORT_TELEMETRY;
-        if (sleepResult!=CAR_FLASH_WAKE_ERROR && UsbDebug_IsVerbose())
+        CarSensors_RequestTemperature();
+        if (sleepResult!=CAR_FLASH_POWER_ERROR && UsbDebug_IsVerbose())
             Debug(sleepResult==CAR_SLEEP_COMPLETED?"Wake from STOP\r\n":"STOP cancelled\r\n");
     }
-    HAL_GPIO_WritePin(BLUE_LED_GPIO_Port,BLUE_LED_Pin,storageOk?GPIO_PIN_SET:((now/250u)&1u?GPIO_PIN_SET:GPIO_PIN_RESET));
 }

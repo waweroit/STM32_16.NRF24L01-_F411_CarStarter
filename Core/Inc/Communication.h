@@ -16,12 +16,20 @@ extern "C" {
 #define COMMUNICATION_MAX_ROUTES     16u
 #define COMMUNICATION_SEND_TIMEOUT_MS 30u
 
+typedef enum
+{
+    COMMUNICATION_TX_THIS_WINDOW,
+    COMMUNICATION_TX_RETRY_ONCE,
+    COMMUNICATION_TX_KEEP_RESULT
+} CommunicationTxPolicy;
+
 typedef struct
 {
     uint8_t sourceId;
     uint8_t destinationId;
     SecureMessageType_t messageType;
     uint16_t payloadLength;
+    CommunicationTxPolicy txPolicy;
     uint8_t payload[SECURE_TRANSPORT_MAX_MESSAGE_SIZE];
 } CommunicationMessage_t;
 
@@ -72,6 +80,12 @@ bool Communication_Send(Communication_t *context,
                         SecureMessageType_t messageType,
                         const void *payload,
                         uint16_t payloadLength);
+bool Communication_SendWithPolicy(Communication_t *context,
+                                  uint8_t destinationId,
+                                  SecureMessageType_t messageType,
+                                  const void *payload,
+                                  uint16_t payloadLength,
+                                  CommunicationTxPolicy policy);
 
 CommunicationStatus_t Communication_Process(Communication_t *context);
 /* Used during relay pulses: sending does not write receive counters to NOR. */
@@ -81,6 +95,8 @@ bool Communication_TryReceive(Communication_t *context,
 bool Communication_IsInitialized(const Communication_t *context);
 bool Communication_IsTxQueueEmpty(const Communication_t *context);
 bool Communication_ResetTxQueue(Communication_t *context);
+/* Clears received requests and returns true if any window-scoped TX was discarded. */
+bool Communication_DiscardWindowTraffic(Communication_t *context);
 CommunicationLinkStatus_t Communication_GetLastLinkStatus(const Communication_t *context);
 SecureTransportStatus_t Communication_GetLastSecureStatus(const Communication_t *context);
 const char *Communication_StatusToString(CommunicationStatus_t status);

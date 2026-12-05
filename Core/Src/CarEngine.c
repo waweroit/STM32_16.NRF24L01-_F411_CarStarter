@@ -1,6 +1,10 @@
 #include "CarEngine.h"
 #include "CarConfig.h"
 #include <string.h>
+
+_Static_assert(CAR_START_VERIFY_SETTLE_MS <= CAR_START_OBSERVE_MS,
+               "START verification must fit in the observation window");
+
 /** Zeruje stan sterownika e, kopiuje funkcje sterowania wyjściami i zgłaszania wyniku z io
  * oraz ustawia czas do zgaszenia (seconds, w sekundach). */
 void CarEngine_Init(CarEngine *e, const CarEngineIo *io, uint32_t seconds)
@@ -48,6 +52,9 @@ void CarEngine_Process(CarEngine *e, uint32_t now, uint16_t mv, bool valid)
     } else if (e->phase == CAR_START_PULSE && elapsed >= CAR_BUTTON_PULSE_MS) {
         e->io.button(false); e->phase = CAR_START_OBSERVE; e->phaseAt = now;
     } else if (e->phase == CAR_START_OBSERVE) {
+#if CAR_START_VERIFY_SETTLE_MS > 0u
+        if (elapsed < CAR_START_VERIFY_SETTLE_MS) return;
+#endif
         bool running = valid && mv >= e->runningMv;
         if (!running && elapsed < CAR_START_OBSERVE_MS) return;
         e->io.key(false); e->phase = CAR_IDLE;

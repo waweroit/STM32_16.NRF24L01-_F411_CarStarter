@@ -14,9 +14,12 @@ out = ROOT/"build/tests"
 out.mkdir(parents=True, exist_ok=True)
 elf = out/"tests.elf"
 sources = ["tests/test_core.c", "tests/test_start.c", "tests/test_button.c", "Core/Src/CarButton.c", "tests/test_sensors.c", "tests/test_radio.c",
-           "Core/Src/nRF24L01.c", "Core/Src/NrfLink.c", "Core/Src/CarSensors.c",
+           "Core/Src/nRF24L01.c", "Core/Src/NrfLink.c", "Core/Src/Communication.c",
+           "Core/Src/CommunicationLink.c", "Core/Src/CarSensors.c",
            "Core/Src/ow.c", "Core/Src/ds18b20.c", "Core/Src/CarEngine.c", "Core/Src/CarStorage.c",
-           "Core/Src/SecureProtocol.c", "Core/Src/DeviceKeys.c", "Core/Src/Crypto.c", "Core/Src/tiny_aes.c"]
+           "Core/Src/SecureProtocol.c", "Core/Src/SecureCommunication.c", "Core/Src/SecureTransport.c",
+           "Core/Src/SecureSessionStorage.c", "Core/Src/CommunicationDevices.c",
+           "Core/Src/DeviceKeys.c", "Core/Src/Crypto.c", "Core/Src/tiny_aes.c"]
 subprocess.run([compiler(), "-mcpu=cortex-m4", "-mthumb", "-mfloat-abi=soft", "-Os", "-g",
     "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections",
     "-DSTM32F411xE", "-DUSE_HAL_DRIVER",
@@ -41,7 +44,7 @@ uc.reg_write(UC_ARM_REG_LR,0x90001)
 uc.emu_start(entry | 1,0x90000,count=500_000_000)
 result=uc.reg_read(UC_ARM_REG_R0)
 group=int.from_bytes(uc.mem_read(stage,4),"little")
-if result or group!=8:
+if result or group!=10:
     raise SystemExit(f"FAIL stage={group}, test source line={result}")
-print("PASS: START request and timer; engine sequencing/timers/rollover; NOR journal rotations + 128 power cuts; authenticated frames/replay/reset; DS18B20 startup, suspend and error recovery; NRF cold initialization and retry; button wake backlog, debounce, long press, overflow and rollover.")
+print("PASS: START request and timer; engine sequencing/timers/rollover; NOR journal rotations + 128 power cuts; authenticated frames/replay/reset and RAM fallback; DS18B20 startup, suspend and error recovery; NRF cold initialization and retry; button wake backlog, debounce, long press, overflow and rollover; delayed threshold response, one retry and window expiry.")
 

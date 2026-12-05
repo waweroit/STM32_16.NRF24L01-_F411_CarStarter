@@ -112,17 +112,22 @@ przechodzi w Deep Power Down, ADC i TIM1 są zatrzymywane, a USB odłączane.
 - Rekordy 64 B zawierają wersję, licznik, konfigurację, stan anty-replay i CRC32.
   Znacznik zatwierdzenia zapisuje się na końcu. Przejście do drugiego sektora
   zachowuje poprzednią poprawną kopię. Programowanie stron nie kasuje sektora.
-- Licznik uruchomień i stan odbioru Root są trwałe. Każda poprawnie
-  uwierzytelniona ramka zapisuje nowy rekord **przed** przekazaniem do aplikacji.
+- Licznik uruchomień i stan odbioru Root są trwałe podczas pracy z W25Q64.
+  Stan odbioru uwierzytelnionej ramki jest aktualizowany przed przekazaniem jej do aplikacji.
   Nie zapisujemy cyklicznych pomiarów. Częstotliwość poleceń wpływa na zużycie NOR.
 - Wewnętrzny sektor Flash STM32 nie jest już używany przez `SecureSessionStorage`.
-- Brak/awaria pamięci lub niepoprawna zawartość bez prawidłowej kopii blokuje
-  zdalny START; aplikacja nie zeruje samoczynnie liczników. LED miga przy błędzie.
+- Po dwóch nieudanych próbach zapisu tego samego rekordu CarStarter pomija
+  W25Q64 do następnego resetu. Aktywna sesja radiowa działa dalej, a ustawienia
+  i stan odbioru są aktualizowane w RAM. Telemetria zgłasza błąd pamięci.
+- Przy zimnym starcie bez sprawnej W25Q64 CarStarter uruchamia radio na
+  ustawieniach domyślnych i zaczyna licznik sesji od 1. Root, który nadal
+  pamięta późniejszą sesję CarStartera, wymaga restartu.
 - AES-128-CTR + 8-bajtowy AES-CMAC, format zgodny z referencyjną warstwą Secure.
   Jedyny autoryzowany nadawca to Root 0x01. CarStarter używa wpisu 0x03 z tabeli
   `CommunicationDevices`; Root musi używać identycznego klucza i adresu.
 - START ma token bieżącej sesji i okna oraz request ID. Nie wolno ponawiać tego
-  samego zamierzonego START z nowym request ID. Ostatni przyjęty ID jest trwały.
+  samego zamierzonego START z nowym request ID. W trybie awaryjnym ostatni
+  przyjęty ID pozostaje w RAM.
 - STOP również niesie request ID. Odpowiedzi STOP zawierają ID i sesję Secure
   ROOT. Do obsługi nowej ramki STOP trzeba zaktualizować oba firmware’y.
 - Przy resecie MCU wyjścia wracają do LOW, timery silnika nie są wznawiane.
@@ -135,14 +140,22 @@ Szczegółowy format: [Integration/ROOT_PROTOCOL.md](Integration/ROOT_PROTOCOL.m
 Projekt Root obsługuje MeasurementUnit i CarStartera przez moduł RootCar.
 Pomocniczy klient integracyjny znajduje się w `Integration/RootCarClient.c/.h`.
 
-Na USB ROOT polecenie `car thresholds 12960 12950` zapisuje oba progi w mV
-w W25Q64 CarStartera. Dla tych ustawień silnik jest rozpoznany jako pracujący
+Na USB ROOT polecenie `car thresholds 12960 12950` ustawia oba progi w mV.
+CarStarter zapisuje je w sprawnej W25Q64. Bez niej trzyma je w RAM do resetu.
+Dla tych ustawień silnik jest rozpoznany jako pracujący
 od 12,960 V, a jako zatrzymany poniżej 12,950 V. Polecenie `car thresholds`
 odczytuje bieżące wartości. Zapis progów jest dostępny poza sekwencją
 rozruchu lub gaszenia i poza odliczaniem do zgaszenia.
 Raport po uruchomieniu i wybudzeniu składa się z telemetrii `0x29`, limitu
 gaszenia `0x2B` i końcowego `READY` (`0x28`). CarStarter odpowiada ramką
-`0x2E` po odczycie lub po zapisaniu progów na żądanie ROOT.
+`0x2E` po odczycie lub po zapisaniu progów na żądanie ROOT. Odpowiedź jest
+kolejkowana najwcześniej po 5 ms i może zostać ponowiona raz po błędzie
+radia. Ponowienie wysyła tę samą parę progów.
+
+Po końcu okna kolejkowane raporty i odpowiedzi na odczyty wygasają.
+CarStarter może dokończyć nadawanie oczekujących wyników START i STOP
+lub zachować je w RAM do następnego okna, gdy radio jest niedostępne.
+Po wybudzeniu składa świeży raport z aktualnym `READY`.
 
 ## Logi diagnostyczne
 
